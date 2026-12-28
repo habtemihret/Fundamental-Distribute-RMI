@@ -7,7 +7,10 @@ import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
 import java.util.*;
+import covid.InfectionDetector;
 import messages.CovidMessage;
+import ordering.OrderingHandler;
+import ordering.SimpleOrderingHandler;
 import remote.ParticipantRemote;
 
 /**
@@ -15,17 +18,6 @@ import remote.ParticipantRemote;
  * Each peer runs its own RMI registry, so there is no central server.
  */
 public class Participant implements ParticipantRemote {
-
-    /** Plug-in point for the causal ordering module. */
-    public interface OrderingHandler {
-        /** Called once after joining: messages already sent by each peer. */
-        void start(Map<String, Integer> baseline);
-        /** Clock entries (delivered counts) to attach to an outgoing message. */
-        Map<String, Integer> snapshot();
-        /** A message arrived from the network. */
-        void receive(CovidMessage message);
-        void peerLeft(String peerId);
-    }
 
     private final String id = UUID.randomUUID().toString();
     private final String name;
@@ -40,6 +32,7 @@ public class Participant implements ParticipantRemote {
     private boolean joined = false;
     private boolean founder = false;
 
+    private volatile Runnable peerListener = () -> { };
     private Registry registry;
     private PeerInfo self;
 
@@ -49,6 +42,15 @@ public class Participant implements ParticipantRemote {
         }
         this.name = name.trim();
         this.ordering = ordering;
+    }
+
+    /** The GUI uses this to refresh its list when someone joins or leaves. */
+    public void setPeerListener(Runnable listener) {
+        this.peerListener = listener;
+    }
+
+    public boolean isFounder() {
+        synchronized (lock) { return founder; }
     }
 
     // ---------------- joining and leaving ----------------
@@ -215,8 +217,10 @@ public class Participant implements ParticipantRemote {
             pending.remove(newcomer.id);
             peers.put(newcomer.id, newcomer);
             count = sentCount;
+            ordering.peerJoined(newcomer.id);
         }
         System.out.println(newcomer.name + " joined the group");
+        peerListener.run();
         return count;
     }
 
@@ -242,7 +246,10 @@ public class Participant implements ParticipantRemote {
             gone = peers.remove(peerId);
             if (gone != null) ordering.peerLeft(peerId);
         }
-        if (gone != null) System.out.println(gone.name + " left the group");
+        if (gone != null) {
+            System.out.println(gone.name + " left the group");
+            peerListener.run();
+        }
     }
 
     /** A crashed peer must not keep its name forever. */
@@ -288,15 +295,10 @@ public class Participant implements ParticipantRemote {
             System.out.println("Usage: <name> <myIP> <myPort> [memberIP memberPort]");
             return;
         }
-        // Temporary handler with NO causal ordering; replace with the real module.
-        OrderingHandler simple = new OrderingHandler() {
-            public void start(Map<String, Integer> baseline) { }
-            public Map<String, Integer> snapshot() { return new HashMap<>(); }
-            public void receive(CovidMessage m) { System.out.println(m); }
-            public void peerLeft(String peerId) { }
-        };
+        // Member 3: replace with the causal ordering handler.
+        OrderingHandler handler = new SimpleOrderingHandler(System.out::println);
 
-        Participant me = new Participant(args[0], simple);
+        Participant me = new Participant(args[0], handler);
         int port = Integer.parseInt(args[2]);
         try {
             if (args.length == 3) me.createGroup(args[1], port);
@@ -305,13 +307,16 @@ public class Participant implements ParticipantRemote {
             System.out.println("Could not start: " + e.getMessage());
             System.exit(1);
         }
-        System.out.println("Ready. Commands: list, send <text>, leave");
+        System.out.println("Ready. Commands: list, check, send <text>, leave");
 
+        InfectionDetector detector = new InfectionDetector();
         Scanner in = new Scanner(System.in);
         while (in.hasNextLine()) {
             String line = in.nextLine().trim();
             if (line.equals("list")) {
                 System.out.println(me.getPeerNames());
+            } else if (line.equals("check")) {
+                System.out.println(detector.checkAndNotify(me).report);
             } else if (line.startsWith("send ")) {
                 me.broadcast(line.substring(5));
             } else if (line.equals("leave")) {

@@ -17,6 +17,7 @@ public class CausalOrderingHandler implements OrderingHandler {
     private final VectorClock delivered = new VectorClock();
     private final Set<String> members = new HashSet<>();  // others still in the group; never me
     private final Set<String> departed = new HashSet<>();
+    private final Set<String> received = new HashSet<>(); // sender:number, to drop copies
     private final List<CovidMessage> waiting = new ArrayList<>(); // in arrival order
 
     public CausalOrderingHandler(Consumer<CovidMessage> deliver) {
@@ -40,6 +41,9 @@ public class CausalOrderingHandler implements OrderingHandler {
 
     @Override
     public synchronized void receive(CovidMessage message) {
+        // Not "number <= delivered": the baseline can already count a message
+        // that was sent to me while I was still joining
+        if (!received.add(message.getSenderId() + ":" + number(message))) return;
         waiting.add(message);
         drain();
     }
@@ -60,9 +64,7 @@ public class CausalOrderingHandler implements OrderingHandler {
     private void drain() {
         for (int i = 0; i < waiting.size(); i++) {
             CovidMessage m = waiting.get(i);
-            if (number(m) <= delivered.get(m.getSenderId())) {
-                waiting.remove(i--); // duplicate
-            } else if (ready(m)) {
+            if (ready(m)) {
                 waiting.remove(i);
                 delivered.advance(m.getSenderId(), number(m));
                 deliver.accept(m);
@@ -74,7 +76,7 @@ public class CausalOrderingHandler implements OrderingHandler {
     private boolean ready(CovidMessage m) {
         String sender = m.getSenderId();
         // Next in order from this sender. A departed sender cannot fill a gap any more.
-        boolean gap = number(m) != delivered.get(sender) + 1;
+        boolean gap = number(m) > delivered.get(sender) + 1;
         if (gap && (!departed.contains(sender) || holds(sender, number(m) - 1))) return false;
 
         for (Map.Entry<String, Integer> e : m.getVectorClock().entrySet()) {
@@ -127,9 +129,17 @@ public class CausalOrderingHandler implements OrderingHandler {
 
         // late joiner: earlier messages count as already delivered
         c = node();
-        c.start(Map.of("A", 5));
+        c.start(Collections.singletonMap("A", 5));
         c.receive(msg("A", "a6", "A", 6));
         expect("a6");
+
+        // sent to me while I was joining, though the baseline already counts it
+        c = node();
+        c.start(Collections.singletonMap("G", 1));
+        c.receive(msg("G", "g1", "G", 1));
+        expect("g1");
+        c.receive(msg("G", "g1", "G", 1));
+        expect("g1");
 
         // a peer that joined later is waited for
         c = node("B");
@@ -150,7 +160,10 @@ public class CausalOrderingHandler implements OrderingHandler {
         c = node();
         c.peerJoined("N");
         c.peerLeft("X");
-        c.start(Map.of("X", 0, "B", 0));
+        Map<String, Integer> both = new HashMap<>();
+        both.put("X", 0);
+        both.put("B", 0);
+        c.start(both);
         c.receive(msg("B", "b1", "X", 3, "B", 1));
         expect("b1");
         c.receive(msg("B", "b2", "N", 1, "B", 2));
@@ -181,8 +194,8 @@ public class CausalOrderingHandler implements OrderingHandler {
     }
 
     private static void expect(String... wanted) {
-        if (!out.equals(List.of(wanted))) {
-            throw new AssertionError("expected " + List.of(wanted) + " but got " + out);
+        if (!out.equals(Arrays.asList(wanted))) {
+            throw new AssertionError("expected " + Arrays.asList(wanted) + " but got " + out);
         }
     }
 }
